@@ -17,6 +17,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,6 +26,7 @@ from typing import Literal
 import duckdb
 from dotenv import load_dotenv
 
+from ingestion.core.http import TooManyRetriesError
 from ingestion.core.lake import RawRecord, write_raw_batch
 from ingestion.sources.tmdb.client import TMDBSource
 from watchpulse.config import Settings
@@ -245,6 +247,36 @@ def _write_batch(
     return record_count
 
 
+def _fetch_or_skip_missing(
+    fetch: Callable[..., RawRecord],
+    candidate: EnrichmentCandidate,
+    *,
+    endpoint: str,
+    failed_titles: list[dict[str, object]],
+) -> RawRecord | None:
+    """Fetch one title payload; record and skip titles TMDB no longer serves."""
+    try:
+        return fetch(entity_type=candidate.content_type, source_title_id=candidate.tmdb_id)
+    except TooManyRetriesError as error:
+        if error.status_code != 404:
+            raise
+    failed_titles.append(
+        {
+            "content_type": candidate.content_type,
+            "tmdb_id": candidate.tmdb_id,
+            "endpoint": endpoint,
+            "status_code": 404,
+        }
+    )
+    logger.warning(
+        "skipping missing TMDB title content_type=%s tmdb_id=%d endpoint=%s status=404",
+        candidate.content_type,
+        candidate.tmdb_id,
+        endpoint,
+    )
+    return None
+
+
 def execute_enrichment(
     plan: tuple[EnrichmentCandidate, ...],
     *,
@@ -265,19 +297,25 @@ def execute_enrichment(
     metadata_written = 0
     providers_written = 0
     titles_processed = 0
+    failed_titles: list[dict[str, object]] = []
     last_progress_at = started_at
     if runs:
         runs.start(run_id=run_id, job_name="tmdb_catalog_enrichment", source="tmdb")
     try:
         with source:
             for candidate in plan:
-                if candidate.metadata_due:
-                    metadata_records.append(
-                        source.fetch_metadata(
-                            entity_type=candidate.content_type,
-                            source_title_id=candidate.tmdb_id,
-                        )
+                metadata = (
+                    _fetch_or_skip_missing(
+                        source.fetch_metadata,
+                        candidate,
+                        endpoint="metadata",
+                        failed_titles=failed_titles,
                     )
+                    if candidate.metadata_due
+                    else None
+                )
+                if metadata is not None:
+                    metadata_records.append(metadata)
                     if len(metadata_records) >= BATCH_SIZE:
                         metadata_written += _write_batch(
                             metadata_records,
@@ -285,13 +323,18 @@ def execute_enrichment(
                             endpoint="metadata",
                             run_id=run_id,
                         )
-                if candidate.providers_due:
-                    provider_records.append(
-                        source.fetch_availability(
-                            entity_type=candidate.content_type,
-                            source_title_id=candidate.tmdb_id,
-                        )
+                providers = (
+                    _fetch_or_skip_missing(
+                        source.fetch_availability,
+                        candidate,
+                        endpoint="watch_providers",
+                        failed_titles=failed_titles,
                     )
+                    if candidate.providers_due
+                    else None
+                )
+                if providers is not None:
+                    provider_records.append(providers)
                     if len(provider_records) >= BATCH_SIZE:
                         providers_written += _write_batch(
                             provider_records,
@@ -340,6 +383,8 @@ def execute_enrichment(
             "titles_processed": titles_processed,
             "metadata_records_written": metadata_written,
             "provider_records_written": providers_written,
+            "failed_titles": failed_titles,
+            "failed_title_count": len(failed_titles),
             "api_request_count": source.request_count,
             "duration_seconds": round(time.monotonic() - started_at, 1),
         }

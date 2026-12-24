@@ -126,4 +126,4 @@ class RateLimitedClient:
                 path=path,
                 attempts=self._request_count - request_count_before,
                 status_code=status_code,
-            ) from exc
+            ) from None  # the httpx error's URL would leak query params such as api_key

@@ -2,7 +2,9 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import duckdb
+import pytest
 
+from ingestion.core.http import TooManyRetriesError
 from ingestion.core.lake import RawRecord, write_raw_batch
 from ingestion.enrich_catalog import execute_enrichment, plan_enrichment
 
@@ -191,3 +193,70 @@ def test_execute_retains_batches_and_counts_requests(tmp_path: Path, monkeypatch
     assert summary["provider_records_written"] == 1
     assert len(list(tmp_path.glob("raw/source=tmdb/endpoint=metadata/**/*.parquet"))) == 1
     assert len(list(tmp_path.glob("raw/source=tmdb/endpoint=watch_providers/**/*.parquet"))) == 1
+
+
+def _fake_source(missing_status: int):
+    class FakeTMDBSource:
+        request_count = 0
+
+        def __init__(self, api_key: str, **_options: str) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc_info: object) -> None:
+            return None
+
+        def fetch_metadata(self, *, entity_type: str, source_title_id: int) -> RawRecord:
+            self.request_count += 1
+            raise TooManyRetriesError(
+                path=f"/{entity_type}/{source_title_id}", attempts=1, status_code=missing_status
+            )
+
+        def fetch_availability(self, *, entity_type: str, source_title_id: int) -> RawRecord:
+            self.request_count += 1
+            return RawRecord(
+                request_params={"entity_type": entity_type, "tmdb_id": source_title_id},
+                payload={"id": source_title_id, "results": {}},
+            )
+
+    return FakeTMDBSource
+
+
+def test_execute_skips_titles_tmdb_no_longer_serves(tmp_path: Path, monkeypatch) -> None:
+    now = datetime(2026, 8, 25, tzinfo=UTC)
+    database = tmp_path / "serving.duckdb"
+    _catalog(database, now)
+    plan = plan_enrichment(
+        database_path=database, lake_root=tmp_path, mode="backfill", max_titles=1, as_of=now
+    )
+    monkeypatch.setattr("ingestion.enrich_catalog.TMDBSource", _fake_source(404))
+
+    summary = execute_enrichment(plan, lake_root=tmp_path, api_key="", mode="backfill")
+
+    assert summary["titles_processed"] == 1
+    assert summary["metadata_records_written"] == 0
+    assert summary["provider_records_written"] == 1
+    assert summary["failed_title_count"] == 1
+    assert summary["failed_titles"] == [
+        {
+            "content_type": plan[0].content_type,
+            "tmdb_id": plan[0].tmdb_id,
+            "endpoint": "metadata",
+            "status_code": 404,
+        }
+    ]
+
+
+def test_execute_still_fails_on_non_404_upstream_errors(tmp_path: Path, monkeypatch) -> None:
+    now = datetime(2026, 8, 25, tzinfo=UTC)
+    database = tmp_path / "serving.duckdb"
+    _catalog(database, now)
+    plan = plan_enrichment(
+        database_path=database, lake_root=tmp_path, mode="backfill", max_titles=1, as_of=now
+    )
+    monkeypatch.setattr("ingestion.enrich_catalog.TMDBSource", _fake_source(401))
+
+    with pytest.raises(TooManyRetriesError):
+        execute_enrichment(plan, lake_root=tmp_path, api_key="", mode="backfill")

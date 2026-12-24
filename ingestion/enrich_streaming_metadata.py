@@ -10,12 +10,36 @@ from pathlib import Path
 import duckdb
 from dotenv import load_dotenv
 
-from ingestion.core.lake import write_raw_batch
+from ingestion.core.http import TooManyRetriesError
+from ingestion.core.lake import RawRecord, write_raw_batch
 from ingestion.sources.tmdb.client import TMDBSource
 from watchpulse.config import Settings
 
 logger = logging.getLogger("ingestion.enrich_streaming_metadata")
 BATCH_SIZE = 10
+
+
+def _write_batch(
+    records: list[RawRecord],
+    *,
+    lake_root: Path,
+    endpoint: str,
+    run_id: str,
+) -> int:
+    if not records:
+        return 0
+    count = len(records)
+    write_raw_batch(
+        records,
+        lake_root=lake_root,
+        source="tmdb",
+        endpoint=endpoint,
+        entity_type="mixed",
+        country="ALL",
+        run_id=run_id,
+    )
+    records.clear()
+    return count
 
 
 def lifecycle_title_refs(
@@ -126,39 +150,75 @@ def run(
     availability_records = []
     metadata_written = 0
     availability_written = 0
+    failed_refs: list[dict[str, object]] = []
     with source:
         for content_type, tmdb_id in metadata_refs:
-            metadata_records.append(
-                source.fetch_metadata(entity_type=content_type, source_title_id=tmdb_id)
-            )
+            try:
+                metadata_records.append(
+                    source.fetch_metadata(entity_type=content_type, source_title_id=tmdb_id)
+                )
+            except TooManyRetriesError as error:
+                if error.status_code != 404:
+                    raise
+                failed_refs.append(
+                    {
+                        "content_type": content_type,
+                        "tmdb_id": tmdb_id,
+                        "endpoint": "metadata",
+                        "status_code": error.status_code,
+                    }
+                )
+                logger.warning(
+                    "skipping missing TMDB lifecycle title content_type=%s tmdb_id=%d status=404",
+                    content_type,
+                    tmdb_id,
+                )
+                continue
+            if len(metadata_records) >= BATCH_SIZE:
+                metadata_written += _write_batch(
+                    metadata_records,
+                    lake_root=lake_root,
+                    endpoint="metadata",
+                    run_id=run_id,
+                )
         for content_type, tmdb_id in availability_refs:
-            availability_records.append(
-                source.fetch_availability(entity_type=content_type, source_title_id=tmdb_id)
-            )
-        for start in range(0, len(metadata_records), BATCH_SIZE):
-            batch = metadata_records[start : start + BATCH_SIZE]
-            write_raw_batch(
-                batch,
-                lake_root=lake_root,
-                source="tmdb",
-                endpoint="metadata",
-                entity_type="mixed",
-                country="ALL",
-                run_id=run_id,
-            )
-            metadata_written += len(batch)
-        for start in range(0, len(availability_records), BATCH_SIZE):
-            batch = availability_records[start : start + BATCH_SIZE]
-            write_raw_batch(
-                batch,
-                lake_root=lake_root,
-                source="tmdb",
-                endpoint="watch_providers",
-                entity_type="mixed",
-                country="ALL",
-                run_id=run_id,
-            )
-            availability_written += len(batch)
+            try:
+                availability_records.append(
+                    source.fetch_availability(entity_type=content_type, source_title_id=tmdb_id)
+                )
+            except TooManyRetriesError as error:
+                if error.status_code != 404:
+                    raise
+                failed_refs.append(
+                    {
+                        "content_type": content_type,
+                        "tmdb_id": tmdb_id,
+                        "endpoint": "watch_providers",
+                        "status_code": error.status_code,
+                    }
+                )
+                logger.warning(
+                    "skipping missing TMDB provider title content_type=%s tmdb_id=%d status=404",
+                    content_type,
+                    tmdb_id,
+                )
+                continue
+            if len(availability_records) >= BATCH_SIZE:
+                availability_written += _write_batch(
+                    availability_records,
+                    lake_root=lake_root,
+                    endpoint="watch_providers",
+                    run_id=run_id,
+                )
+        metadata_written += _write_batch(
+            metadata_records, lake_root=lake_root, endpoint="metadata", run_id=run_id
+        )
+        availability_written += _write_batch(
+            availability_records,
+            lake_root=lake_root,
+            endpoint="watch_providers",
+            run_id=run_id,
+        )
     return {
         "run_id": run_id,
         "event_type": event_type,
@@ -167,6 +227,8 @@ def run(
         "availability_titles_requested": len(availability_refs),
         "metadata_records_written": metadata_written,
         "availability_records_written": availability_written,
+        "failed_titles": failed_refs,
+        "failed_title_count": len(failed_refs),
         "api_request_count": source.request_count,
     }
 

@@ -137,3 +137,38 @@ def test_catalog_over_source_page_limit_is_never_complete(tmp_path: Path, monkey
     assert query["expected_pages"] == 500
     assert query["truncated_by_source_limit"] is True
     assert query["complete"] is False
+
+
+def test_discovery_remains_complete_when_catalog_grows_during_pagination(
+    tmp_path: Path, monkeypatch
+) -> None:
+    class GrowingTMDBSource(FakeTMDBSource):
+        def fetch_titles(self, **kwargs):
+            for page, tmdb_id in ((1, 101), (2, 202), (3, 303)):
+                self.request_count += 1
+                yield RawRecord(
+                    request_params={"page": page},
+                    payload={
+                        "page": page,
+                        "total_pages": 2 if page == 1 else 3,
+                        "total_results": 3,
+                        "results": [{"id": tmdb_id}],
+                    },
+                )
+
+    GrowingTMDBSource.instances.clear()
+    monkeypatch.setattr("ingestion.run.TMDBSource", GrowingTMDBSource)
+
+    summary = run(
+        lake_root=tmp_path / "lake",
+        api_key="test-key",  # pragma: allowlist secret
+        countries=("GR",),
+        providers={"netflix": 8},
+        entity_types=("movie",),
+    )
+
+    query = summary["discovery_queries"][0]
+    assert query["expected_pages"] == 2
+    assert query["pages_fetched"] == 3
+    assert query["complete"] is True
+    assert summary["discovery_complete"] is True

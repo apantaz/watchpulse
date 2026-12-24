@@ -55,9 +55,12 @@ def test_get_json_does_not_retry_on_4xx_other_than_429() -> None:
         return httpx.Response(404)
 
     with _client(handler) as client:
-        with pytest.raises(TooManyRetriesError):
+        with pytest.raises(TooManyRetriesError) as captured:
             client.get_json("/thing")
     assert calls["n"] == 1
+    assert captured.value.status_code == 404
+    assert captured.value.attempts == 1
+    assert "example.test" not in str(captured.value)
 
 
 def test_get_json_never_exceeds_request_budget() -> None:

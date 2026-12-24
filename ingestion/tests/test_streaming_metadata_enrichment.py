@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from ingestion.core.http import TooManyRetriesError
 from ingestion.core.lake import RawRecord, write_raw_batch
 from ingestion.enrich_streaming_metadata import pending_title_refs, run
 
@@ -113,3 +114,46 @@ def test_run_fetches_only_pending_lifecycle_metadata(tmp_path: Path, monkeypatch
         )
         == 1
     )
+
+
+def test_run_skips_one_missing_tmdb_title_and_checkpoints_successes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _streaming_event(tmp_path)
+
+    class FakeTMDBSource:
+        request_count = 0
+
+        def __init__(self, api_key: str, **options: str) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info: object) -> None:
+            return None
+
+        def fetch_metadata(self, *, entity_type: str, source_title_id: int) -> RawRecord:
+            self.request_count += 1
+            if source_title_id == 101:
+                raise TooManyRetriesError(path="/movie/101", attempts=1, status_code=404)
+            return RawRecord(
+                request_params={"entity_type": entity_type, "tmdb_id": source_title_id},
+                payload={"id": source_title_id, "name": "Two"},
+            )
+
+    monkeypatch.setattr("ingestion.enrich_streaming_metadata.TMDBSource", FakeTMDBSource)
+
+    summary = run(lake_root=tmp_path, api_key="", country="GR")
+
+    assert summary["metadata_records_written"] == 1
+    assert summary["failed_title_count"] == 1
+    assert summary["failed_titles"] == [
+        {
+            "content_type": "movie",
+            "tmdb_id": 101,
+            "endpoint": "metadata",
+            "status_code": 404,
+        }
+    ]
+    assert pending_title_refs(tmp_path, country="GR") == (("movie", 101),)

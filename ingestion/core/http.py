@@ -19,7 +19,14 @@ from tenacity import (
 
 
 class TooManyRetriesError(RuntimeError):
-    pass
+    """Safe upstream failure that never includes query parameters or secrets."""
+
+    def __init__(self, *, path: str, attempts: int, status_code: int | None) -> None:
+        self.path = path
+        self.attempts = attempts
+        self.status_code = status_code
+        status = f" status={status_code}" if status_code is not None else ""
+        super().__init__(f"GET {path} failed after {attempts} attempt(s);{status}")
 
 
 class RequestBudgetExceeded(RuntimeError):
@@ -89,6 +96,8 @@ class RateLimitedClient:
             time.sleep(remaining)
 
     def get_json(self, path: str, params: dict | None = None) -> dict:
+        request_count_before = self._request_count
+
         @retry(
             reraise=True,
             stop=stop_after_attempt(self._max_attempts),
@@ -110,6 +119,11 @@ class RateLimitedClient:
         try:
             return _do_get()
         except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            status_code = (
+                exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            )
             raise TooManyRetriesError(
-                f"GET {path} failed after {self._max_attempts} attempts: {exc}"
-            ) from exc
+                path=path,
+                attempts=self._request_count - request_count_before,
+                status_code=status_code,
+            ) from None  # the httpx error's URL would leak query params such as api_key

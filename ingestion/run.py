@@ -105,7 +105,7 @@ def run(
                                 "expected_pages": expected_pages,
                                 "pages_fetched": pages_fetched,
                                 "total_results": int(first_payload.get("total_results", 0) or 0),
-                                "complete": pages_fetched == expected_pages
+                                "complete": pages_fetched >= expected_pages
                                 and upstream_total_pages <= MAX_DISCOVER_PAGES,
                                 "truncated_by_source_limit": upstream_total_pages
                                 > MAX_DISCOVER_PAGES,
